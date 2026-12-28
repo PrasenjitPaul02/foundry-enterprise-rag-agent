@@ -1,0 +1,167 @@
+trigger:
+  branches:
+    include:
+      - main
+      - release/*
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  pythonVersion: '3.12'
+  acrServiceConnection: 'your-acr-service-connection'
+  acrLoginServer: 'yourregistry.azurecr.io'
+  imageName: 'foundry-enterprise-rag-agent'
+  imageTag: '$(Build.BuildId)'
+
+stages:
+  - stage: Build
+    displayName: 'Build, Test, and Scan'
+    jobs:
+      - job: BuildAndTest
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - script: |
+              pip install uv
+              uv sync --frozen --extra dev --extra mcp
+            displayName: 'Install locked dependencies'
+
+          - script: uv run ruff check .
+            displayName: 'Lint with ruff'
+
+          - script: uv run pytest -v
+            displayName: 'Run mocked unit and API tests'
+
+          - script: |
+              uv export --frozen --no-dev --no-hashes --output-file requirements-audit.txt
+              uvx pip-audit -r requirements-audit.txt
+            displayName: 'Scan runtime dependencies with pip-audit'
+
+          - task: Docker@2
+            displayName: 'Build API container image'
+            condition: eq(variables['Build.Reason'], 'PullRequest')
+            inputs:
+              repository: '$(imageName)'
+              command: 'build'
+              Dockerfile: 'Dockerfile'
+              buildContext: '.'
+              tags: |
+                $(imageTag)
+
+          - task: Docker@2
+            displayName: 'Build SQL MCP container image'
+            condition: eq(variables['Build.Reason'], 'PullRequest')
+            inputs:
+              repository: '$(imageName)-sql-mcp'
+              command: 'build'
+              Dockerfile: 'mcp_servers/Dockerfile'
+              buildContext: '.'
+              tags: |
+                $(imageTag)
+
+          - task: Docker@2
+            displayName: 'Build and push image to ACR'
+            condition: ne(variables['Build.Reason'], 'PullRequest')
+            inputs:
+              containerRegistry: '$(acrServiceConnection)'
+              repository: '$(imageName)'
+              command: 'buildAndPush'
+              Dockerfile: 'Dockerfile'
+              buildContext: '.'
+              tags: |
+                $(imageTag)
+                latest
+
+  - stage: DeployDev
+    displayName: 'Deploy to Dev'
+    dependsOn: Build
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      - group: foundry-agent-dev
+    jobs:
+      - deployment: DeployDevApp
+        environment: 'foundry-agent-dev'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Update Container App (dev)'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnectionDev)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      set -euo pipefail
+                      az containerapp update \
+                        --name "$(containerAppName)" \
+                        --resource-group "$(resourceGroupName)" \
+                        --image "$(acrLoginServer)/$(imageName):$(imageTag)" \
+                        --set-env-vars \
+                          FOUNDRY_PROJECT_ENDPOINT="$(FOUNDRY_PROJECT_ENDPOINT)" \
+                          MODEL_DEPLOYMENT_NAME="$(MODEL_DEPLOYMENT_NAME)" \
+                          AI_SEARCH_CONNECTION_ID="$(AI_SEARCH_CONNECTION_ID)" \
+                          AI_SEARCH_INDEX_NAME="$(AI_SEARCH_INDEX_NAME)" \
+                          MCP_SERVER_URL="$(MCP_SERVER_URL)" \
+                          MCP_CONNECTION_ID="$(MCP_CONNECTION_ID)" \
+                          APPLICATIONINSIGHTS_CONNECTION_STRING="$(APPINSIGHTS_CONN_STRING)"
+
+  - stage: ApprovalGate
+    displayName: 'Production Approval'
+    dependsOn: DeployDev
+    jobs:
+      - job: WaitForApproval
+        pool: server
+        steps:
+          - task: ManualValidation@1
+            inputs:
+              notifyUsers: '$(approverEmails)'
+              instructions: 'Verify dev responses, Content Safety blocks, and App Insights telemetry before promoting.'
+              onTimeout: 'reject'
+            timeoutInMinutes: 1440
+
+  - stage: DeployProd
+    displayName: 'Deploy to Production'
+    dependsOn: ApprovalGate
+    variables:
+      - group: foundry-agent-prod
+    jobs:
+      - deployment: DeployProdApp
+        environment: 'foundry-agent-prod'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Update Container App (prod)'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnectionProd)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      set -euo pipefail
+                      az containerapp update \
+                        --name "$(containerAppName)" \
+                        --resource-group "$(resourceGroupName)" \
+                        --image "$(acrLoginServer)/$(imageName):$(imageTag)" \
+                        --min-replicas 2 \
+                        --max-replicas 10 \
+                        --set-env-vars \
+                          FOUNDRY_PROJECT_ENDPOINT="$(FOUNDRY_PROJECT_ENDPOINT)" \
+                          MODEL_DEPLOYMENT_NAME="$(MODEL_DEPLOYMENT_NAME)" \
+                          AI_SEARCH_CONNECTION_ID="$(AI_SEARCH_CONNECTION_ID)" \
+                          AI_SEARCH_INDEX_NAME="$(AI_SEARCH_INDEX_NAME)" \
+                          MCP_SERVER_URL="$(MCP_SERVER_URL)" \
+                          MCP_CONNECTION_ID="$(MCP_CONNECTION_ID)" \
+                          APPLICATIONINSIGHTS_CONNECTION_STRING="$(APPINSIGHTS_CONN_STRING)"
